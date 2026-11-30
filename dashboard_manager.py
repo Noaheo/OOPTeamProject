@@ -15,6 +15,7 @@
 from collections import Counter
 from dataclasses import dataclass
 from html import escape
+import math
 import re
 
 import pandas as pd
@@ -70,7 +71,7 @@ PANELS = {
         "All quarters", "Compares matching quarters across two chosen years.",
     ),
     "day_types": Panel(
-        "Weekday vs. Weekend", "Sales split between weekdays and weekends",
+        "Weekday vs. Weekend", "Totals: 5 weekdays vs 2 weekend days",
         "sales_analyzer", "weekday_weekend", "sales_visualizer", "plot_day_types", "bar",
     ),
     "day_pattern": Panel(
@@ -91,7 +92,7 @@ PANELS = {
         "demographic_analyzer", "gender_share", "demographic_visualizer", "plot_gender_share", "pie",
     ),
     "age": Panel(
-        "Sales by age group", "Estimated sales, transaction counts, and shares from 10s to 60+",
+        "Sales by age group", "Estimated sales from 10s to 60+; open the table for transactions and shares",
         "demographic_analyzer", "age_group_share", "demographic_visualizer", "plot_age_groups", "bar",
     ),
     # District Comparison
@@ -129,6 +130,22 @@ SKELETONS = {
            '<circle cx="235" cy="44" r="8" fill="#CBD5E8"/>',
 }
 
+CHART_FONT = dict(family="Pretendard, -apple-system, Segoe UI, sans-serif", size=15, color="#1F2937")
+# One meaning per colour across every tab: accent = the current / focus value, light = base or compared,
+# pink = female, amber = weekend (and nothing else). Green and red mark +/- changes, always with a sign.
+ACCENT, LIGHT = "#3B5BDB", "#91A7FF"
+LABEL_COLORS = {"Male": ACCENT, "Female": "#F06595", "Weekday": ACCENT, "Weekend": "#F59F00",
+                "Sat": "#F59F00", "Sun": "#F59F00"}
+# Panels whose bars also show each bar's share of the total, e.g. "70.06T (75.3%)"
+SHARE_PANELS = {"day_types"}
+# Notes that carry the chart's real answer (shown at full size, not as a footnote)
+KEY_NOTES = {"day_types", "time_pattern"}
+# More bars than this and only the tallest bar gets a value label
+MAX_BAR_LABELS = 10
+PANEL_NOTES = {
+    "trend": "The axis does not start at zero, so small quarter-to-quarter changes are easy to see.",
+}
+
 STYLE = """
 <style>
 @import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css');
@@ -142,43 +159,75 @@ html, body, .stApp, .stApp p, .stApp li, .stApp label, .stApp input,
   font-family: "Pretendard", -apple-system, "Segoe UI", sans-serif;
 }
 
-/* Canvas and white cards */
-.stApp, [data-testid="stHeader"] { background: var(--dash-canvas); }
-.block-container, [data-testid="stMainBlockContainer"] { padding-top: 3.2rem; max-width: 1280px; }
-[class*="st-key-card-"] { background: #FFFFFF; border: none !important; border-radius: 14px;
-  box-shadow: 0 1px 3px rgba(16, 24, 40, .06); padding: 1rem 1.1rem; }
+/* White page. Only the filter bar and the key figures sit on a tinted surface;
+   chart panels are separated by space and a thin rule instead of identical boxed cards. */
+.stApp, [data-testid="stHeader"] { background: #FFFFFF; }
+/* Wider page with slimmer side gutters: on a 1920px projector the content used to fill only 58% of the width */
+.block-container, [data-testid="stMainBlockContainer"] { padding: 3.2rem 2.5rem 2rem; max-width: 1600px; }
+[class*="st-key-card-"] { background: transparent; border: none !important; border-radius: 0;
+  border-top: 1px solid var(--dash-line) !important; padding: 1rem 0 .4rem; margin-top: .4rem; }
 
 [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"] { display: none; }
 
 /* Page title and filter bar */
-.dash-title { font-size: 1.6rem; font-weight: 700; color: var(--dash-ink); margin: 0; }
+.dash-title { font-size: 2.15rem; font-weight: 800; color: var(--dash-navy); margin: 0;
+  letter-spacing: -.02em; line-height: 1.2; }
 .dash-sec { display: flex; align-items: baseline; gap: .5rem; flex-wrap: wrap; margin: .8rem 0 .7rem; }
 .dash-sec i { color: var(--dash-accent); font-size: 1.2rem; align-self: center; }
 .dash-sec span { font-size: 1.2rem; font-weight: 700; color: var(--dash-ink); }
 .dash-sec em { font-style: normal; font-size: .85rem; color: var(--dash-muted); }
-.dash-subtitle { font-size: .88rem; color: var(--dash-muted); margin: .15rem 0 .9rem; }
+.dash-subtitle { font-size: .98rem; color: var(--dash-muted); margin: .4rem 0 1.1rem; }
 
 /* Cards */
 .dash-head { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
-.dash-panel-title { font-size: 1rem; font-weight: 700; color: var(--dash-ink); }
-.dash-panel-desc { font-size: .8rem; color: var(--dash-muted); margin: .1rem 0 .4rem; }
-.dash-scope { font-size: .7rem; font-weight: 600; color: #495057; background: #F1F3F5;
+.dash-panel-title { font-size: 1.1rem; font-weight: 700; color: var(--dash-ink); }
+.dash-panel-desc { font-size: 1rem; color: #4B5563; margin: .1rem 0 .4rem; }
+.dash-note { font-size: .98rem; color: #4B5563; margin: -.2rem 0 .6rem; }
+.dash-scope-line { font-size: 1rem; color: #4B5563; margin: .55rem 0 .9rem; }
+.dash-scope-line b { color: var(--dash-ink); font-weight: 600; }
+.dash-scope { font-size: .9rem; font-weight: 600; color: #495057; background: #F1F3F5;
   border-radius: 999px; padding: .1rem .55rem; cursor: help; }
 
-.dash-kpi { background: #FFFFFF; border-radius: 14px; padding: 1rem 1.2rem; height: 100%;
-  box-shadow: 0 1px 2px rgba(16, 24, 40, .05); }
-.dash-kpi-label { font-size: .8rem; font-weight: 600; color: var(--dash-muted); }
-.dash-kpi-value { font-size: 1.65rem; font-weight: 700; color: var(--dash-ink); line-height: 1.45;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dash-kpi { background: var(--dash-canvas); border-radius: 12px; padding: 1rem 1.2rem; height: 100%;
+  margin-bottom: .35rem; }
+.dash-kpi-label { font-size: .98rem; font-weight: 600; color: var(--dash-muted); }
+.dash-kpi-value { font-size: 2rem; font-weight: 800; color: var(--dash-ink); line-height: 1.35;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; letter-spacing: -.01em; }
+.dash-kpi-value.up { color: #0F7B4F; }
+.dash-kpi-value.down { color: #C92A2A; }
+.dash-note.key { font-size: 1.05rem; font-weight: 600; color: var(--dash-ink); }
+.dash-kpi-value.name { font-size: 1.5rem; line-height: 1.8; }
+.dash-kpi-value i { font-size: 1.4rem; margin-right: .15rem; vertical-align: -.1rem; }
 .dash-kpi-value.empty { color: #CBD2DF; }
-.dash-kpi-sub { font-size: .75rem; color: var(--dash-muted); }
+.dash-kpi-sub { font-size: .92rem; color: var(--dash-muted); }
+/* Numbers fade in on every refresh, so a filter change is visible at a glance */
+@keyframes dash-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+.dash-kpi-value { animation: dash-in .25s ease-out; }
+@media (prefers-reduced-motion: reduce) { .dash-kpi-value { animation: none; } }
+/* Filter bar stays at the top while scrolling */
+[data-testid="stLayoutWrapper"]:has(> .st-key-card-filters) { position: sticky; top: 3.75rem; z-index: 99; }
+/* Tabs are the main navigation: bigger, and the open tab is a filled pill visible from the back row.
+   (Streamlit's tabs are react-aria elements: role="tablist" / data-testid="stTab".) */
+.stTabs [role="tablist"] { gap: .35rem; padding-bottom: .55rem; border-bottom: 1px solid var(--dash-line); }
+.stTabs .react-aria-SelectionIndicator { display: none; }
+.stTabs [data-testid="stTab"] { height: auto; padding: .5rem 1.15rem; border-radius: 999px; transition: background .15s; }
+.stTabs [data-testid="stTab"]:hover { background: var(--dash-canvas); }
+.stTabs [data-testid="stTab"] p { font-size: 1.15rem; font-weight: 600; color: #4B5563; }
+.stTabs [data-testid="stTab"][aria-selected="true"] { background: var(--dash-navy); }
+.stTabs [data-testid="stTab"][aria-selected="true"] p { color: #FFFFFF; }
+.st-key-card-filters { background: var(--dash-canvas); border-top: none !important; border-radius: 12px;
+  padding: .75rem 1rem; margin-top: 0; box-shadow: 0 2px 8px rgba(16, 24, 40, .06); }
 
+/* Global filters: white fields on the tinted bar. Controls inside a section: outlined, one step lighter,
+   so it is clear which choices change the whole page and which change only that chart. */
+.st-key-card-filters .react-aria-ComboBox > [role="group"] { background: #FFFFFF; border-color: #FFFFFF; }
+[class*="st-key-card-"]:not(.st-key-card-filters) .react-aria-ComboBox > [role="group"] {
+  background: #FFFFFF; border: 1px solid #D5DBE3; }
 .dash-skeleton svg { width: 100%; height: 150px; display: block; margin: .4rem 0 .6rem; }
 .dash-pending-row { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
 .dash-soon { font-size: .75rem; font-weight: 600; color: #6B7280; background: #F1F3F5;
   border-radius: 999px; padding: .15rem .6rem; }
 .dash-owner { font-size: .78rem; color: var(--dash-muted); }
-.dash-note { font-size: .78rem; color: #B35C00; margin: .2rem 0 .4rem; }
 </style>
 """
 
@@ -249,24 +298,24 @@ class DashboardManager:
             "District Comparison",
             "District Map",
         ], key="analysis_tab", on_change="rerun")
+        # Every tab: key figures, then the map in the same spot showing that tab's data, then the charts.
         with tab_sales:
             if tab_sales.open:
-                self._render_sales_map(filters)
-                self.render_overview(filters)
-            self._section("sales")
+                self._top_row(filters, lambda: self._render_sales_map(filters))
             self.render_sales_analysis(filters)
         with tab_demo:
-            self._render_demographic_map(filters, tab_demo.open)
             if tab_demo.open:
-                self.render_overview(filters)
-            self._section("demographic")
+                self._top_row(filters, lambda: self._render_demographic_map(filters, True))
+            else:
+                self._render_demographic_map(filters, False)
             self.render_demographics(filters)
         with tab_comp:
             self.render_comparison(filters, show_map=tab_comp.open)
         with tab_map:
             if tab_map.open:
+                self._scope_line(filters)
+                self.render_overview(filters, all_districts_note=True)
                 self.render_map(filters)
-                self.render_overview(filters)
 
     # ------------------------------------------------------------------
     # Filter bar at the top of every page
@@ -292,7 +341,7 @@ class DashboardManager:
         years = sorted(periods["year"].unique().tolist(), reverse=True)
         self._available_years = [int(y) for y in years]
 
-        with self._card():
+        with st.container(border=True, key="card-filters"):
             ind_col, dist_col, year_col, quarter_col = st.columns([3, 3, 1.3, 1.3])
             industry = ind_col.selectbox(
                 "Industry",
@@ -328,13 +377,13 @@ class DashboardManager:
     # ------------------------------------------------------------------
     # Overview — key figures (total sales, transactions, YoY growth, top age group)
     # ------------------------------------------------------------------
-    def render_overview(self, filters):
+    def render_overview(self, filters, all_districts_note=False, stacked=False):
         data = self._period_data(filters)
         if data.empty:
             st.warning("No data for the selected filters. Try changing them.")
             return
 
-        kpi_items = []  # (label, value, sub, empty)
+        kpi_items = []  # (label, value, sub, empty[, tone, exact value for the tooltip])
         if self._ready("summary"):
             summary = self._analyze(PANELS["summary"], data)
             if isinstance(summary, dict):
@@ -343,12 +392,16 @@ class DashboardManager:
                     self._format(summary.get("total_sales")),
                     filters.period_label(),
                     summary.get("total_sales") is None,
+                    None,
+                    self._exact(summary.get("total_sales"), "KRW"),
                 ))
                 kpi_items.append((
                     "Transactions",
                     self._format(summary.get("total_transactions")),
                     filters.period_label(),
                     summary.get("total_transactions") is None,
+                    None,
+                    self._exact(summary.get("total_transactions"), "transactions"),
                 ))
 
         prev_year = filters.year - 1
@@ -368,33 +421,88 @@ class DashboardManager:
                     sub = f"vs. {prev_year} (Q1-Q4)"
                 else:
                     sub = f"vs. {prev_year} (" + ", ".join(f"Q{q}" for q in mq) + ")"
+                rate = float(yoy_result["growth_rate"])
+                # Within +/-1% is treated as flat: no alarm colour for a -0.2% year, and it says so in words.
+                tone = "flat" if abs(rate) < 1 else "up" if rate > 0 else "down"
                 kpi_items.append((
                     "YoY growth",
-                    f"{yoy_result['growth_rate']:+.2f}%",
-                    sub,
+                    f"{rate:+.1f}%",
+                    ("Flat " + sub) if tone == "flat" else sub,
                     False,
+                    tone,
                 ))
+
+        top = self._top_district(filters)
+        if top is not None:
+            name, sales = top
+            kpi_items.append(("Top district", name, f"{self._format(sales)} · highest of all districts",
+                              False, "name", name))
 
         if self._ready("major_group"):
             top_age = self._analyze(PANELS["major_group"], data)
             if isinstance(top_age, dict) and top_age.get("age_group"):
                 share = top_age.get("sales_share")
-                sub = f"{share:.1f}% of age sales" if share is not None and not pd.isna(share) else ""
-                kpi_items.append(("Top age group", str(top_age["age_group"]), sub, False))
+                sub = f"{share:.1f}% of sales with known age" if share is not None and not pd.isna(share) else ""
+                group = str(top_age["age_group"])
+                help_text = "60+ covers every age from 60 up, a wider span than the 10-year groups." \
+                    if group.endswith("+") else ""
+                kpi_items.append(("Top age group", group, sub, False, None, help_text))
             else:
                 kpi_items.append(("Top age group", "No data", "No age sales recorded", True))
 
         if not kpi_items:
             return
 
-        columns = st.columns(len(kpi_items))
-        for col, (label, value, sub, empty) in zip(columns, kpi_items):
+        columns = [st.container() for _ in kpi_items] if stacked else st.columns(len(kpi_items))
+        for col, item in zip(columns, kpi_items):
+            label, value, sub, empty = item[:4]
+            tone = item[4] if len(item) > 4 and item[4] else ""
+            exact = item[5] if len(item) > 5 and item[5] else ""
+            classes = " ".join(c for c in ("dash-kpi-value", "empty" if empty else "", tone) if c)
+            icon = {"up": '<i class="ti ti-trending-up"></i>', "down": '<i class="ti ti-trending-down"></i>',
+                    }.get(tone, "")
             col.markdown(
                 f'<div class="dash-kpi"><div class="dash-kpi-label">{escape(label)}</div>'
-                f'<div class="dash-kpi-value{" empty" if empty else ""}">{escape(value)}</div>'
+                f'<div class="{classes}" title="{escape(exact)}">{icon}{escape(value)}</div>'
                 f'<div class="dash-kpi-sub">{escape(sub) or "&nbsp;"}</div></div>',
                 unsafe_allow_html=True,
             )
+
+        if all_districts_note and filters.district:
+            st.markdown('<div class="dash-note">These figures follow the District filter; '
+                        'the ranking and the map compare all districts.</div>', unsafe_allow_html=True)
+
+    def _top_district(self, filters):
+        # Answers the first question people ask: which district sold the most (industry and period filters apply).
+        if not self._ready("ranking"):
+            return None
+        top = self._safe_call(
+            lambda: self.district_comparator(self._ranking_data(filters)).rank_districts(1, "top"),
+            label="DistrictComparator.rank_districts()",
+        )
+        if top is None or top.empty:
+            return None
+        row = top.iloc[0]
+        name = self._district_names.get(row["district_code"], str(row.get("district_name", "")))
+        return name, row["total_sales"]
+
+    def _scope_line(self, filters):
+        st.markdown(
+            f'<div class="dash-scope-line">Showing <b>{escape(filters.industry_name)}</b> · '
+            f'<b>{escape(filters.district_name)}</b> · <b>{escape(filters.period_label())}</b></div>',
+            unsafe_allow_html=True,
+        )
+
+    def _top_row(self, filters, draw_map, all_districts_note=False, scope=True):
+        # Map (2/3) and the four key figures stacked beside it (1/3): a map-shaped map, numbers at a glance.
+        if scope:
+            self._scope_line(filters)
+        map_col, kpi_col = st.columns([2, 1], gap="medium")
+        with kpi_col, self._card():
+            # Same rule and top offset as the map panel, so both columns start on one line.
+            self.render_overview(filters, all_districts_note=all_districts_note, stacked=True)
+        with map_col:
+            return draw_map()
 
     # ------------------------------------------------------------------
     # Sales Analysis — quarterly trend, YoY comparison, day type, weekday, time slot
@@ -402,14 +510,14 @@ class DashboardManager:
     def render_sales_analysis(self, filters):
         trend_data = self._trend_data(filters)
         data = self._period_data(filters)
-        self._row([("trend", 1, lambda: self._render_panel("trend", trend_data))])
         self._row([
-            ("year_comparison", 3, lambda: self._render_year_comparison_card(filters)),
-            ("day_types", 2, lambda: self._render_panel("day_types", data)),
+            ("trend", 2, lambda: self._render_panel("trend", trend_data)),
+            ("day_types", 1, lambda: self._render_panel("day_types", data, note=self._per_day_note)),
         ])
+        self._row([("year_comparison", 1, lambda: self._render_year_comparison_card(filters))])
         self._row([
             ("day_pattern", 1, lambda: self._render_panel("day_pattern", data)),
-            ("time_pattern", 1, lambda: self._render_panel("time_pattern", data)),
+            ("time_pattern", 1, lambda: self._render_panel("time_pattern", data, note=self._per_hour_note)),
         ])
 
     def _render_year_comparison_card(self, filters):
@@ -433,7 +541,7 @@ class DashboardManager:
                 if (default_b - 1) in years
                 else next(y for y in years if y != default_b)
             )
-            col_a, col_b = st.columns(2)
+            col_a, col_b, _ = st.columns([1, 1, 2])
             year_a = col_a.selectbox(
                 "Base year", years, index=years.index(default_a), key="yoy_year_a"
             )
@@ -453,20 +561,33 @@ class DashboardManager:
             if result is None:
                 return
 
+            chart_col, table_col = st.columns([1, 1], vertical_alignment="center")
             plot = getattr(self.sales_visualizer, panel.plot)
             figure = self._safe_call(plot, result, label=self._label(panel.visualizer, panel.plot))
             if figure is not None:
-                st.plotly_chart(self._fit(figure), width="stretch", config={"displayModeBar": False})
+                bars = [t for t in figure.data if getattr(t, "type", "") == "bar"]
+                for trace in bars[:-1]:
+                    trace.marker.color = LIGHT
+                if bars:
+                    last = bars[-1]
+                    last.marker.color = ACCENT
+                    if last.customdata is not None:
+                        last.update(text=[self._short_pct(c) for c in last.customdata],
+                                    textposition="outside", cliponaxis=False, constraintext="none",
+                                    textfont=dict(size=14, color="#1F2937"))
+                with chart_col:
+                    st.plotly_chart(self._fit(figure), width="stretch", config={"displayModeBar": False})
 
             if not result.empty:
                 display = pd.DataFrame({
                     "Quarter": ["Q" + str(q) for q in result["quarter"]],
-                    f"{year_a} Sales (KRW)": [self._format_int(v) for v in result["sales_a"]],
-                    f"{year_b} Sales (KRW)": [self._format_int(v) for v in result["sales_b"]],
-                    "Difference (KRW)": [self._format_signed_int(v) for v in result["difference"]],
+                    f"{year_a} Sales (KRW)": self._format_column(result["sales_a"]),
+                    f"{year_b} Sales (KRW)": self._format_column(result["sales_b"]),
+                    "Difference (KRW)": self._format_column(result["difference"], signed=True),
                     "Growth (%)": [self._format_pct(v, signed=True) for v in result["growth_rate"]],
                 })
-                st.dataframe(display, width="stretch", hide_index=True)
+                table_col.dataframe(self._styled(display, ["Difference (KRW)", "Growth (%)"]),
+                                    width="stretch", hide_index=True)
 
     # ------------------------------------------------------------------
     # Demographic Analysis — gender sales/share, age-group sales/share
@@ -478,23 +599,11 @@ class DashboardManager:
             return
 
         self._row([
-            ("gender", 3, lambda: self._render_panel("gender", data)),
-            ("gender_share", 2, lambda: self._render_panel("gender_share", data)),
+            ("gender", 1, lambda: self._render_panel("gender", data)),
+            ("gender_share", 1, lambda: self._render_panel("gender_share", data)),
         ])
 
-        if self._has("demographic_analyzer", "gender_share"):
-            gender_tbl = self._safe_call(
-                lambda: self.demographic_analyzer(data).gender_share(),
-                label="DemographicAnalyzer.gender_share()",
-            )
-            if gender_tbl is not None and not gender_tbl.empty:
-                with self._card():
-                    st.markdown('<div class="dash-panel-title">Gender sales breakdown</div>', unsafe_allow_html=True)
-                    st.dataframe(
-                        self._format_demographic_table(gender_tbl, "gender", "Gender"),
-                        width="stretch",
-                        hide_index=True,
-                    )
+        self._coverage_note(data)
 
         if self._ready("age"):
             panel = PANELS["age"]
@@ -507,11 +616,32 @@ class DashboardManager:
                     if figure is not None:
                         st.plotly_chart(self._fit(figure), width="stretch", config={"displayModeBar": False})
                     if not age_tbl.empty:
-                        st.dataframe(
-                            self._format_demographic_table(age_tbl, "age_group", "Age Group"),
-                            width="stretch",
-                            hide_index=True,
-                        )
+                        with st.expander("Show table"):
+                            st.dataframe(
+                                self._format_demographic_table(age_tbl, "age_group", "Age Group"),
+                                width="stretch",
+                                hide_index=True,
+                            )
+
+    def _coverage_note(self, data):
+        # Gender/age totals only include sales with a customer record, so they are smaller than total sales.
+        if not (self._has("demographic_analyzer", "gender_share") and self._ready("summary")):
+            return
+        gender_tbl = self._safe_call(lambda: self.demographic_analyzer(data).gender_share(),
+                                     label="DemographicAnalyzer.gender_share()")
+        summary = self._analyze(PANELS["summary"], data)
+        if gender_tbl is None or gender_tbl.empty or not isinstance(summary, dict):
+            return
+        covered = pd.to_numeric(gender_tbl["total_sales"], errors="coerce").sum()
+        total = summary.get("total_sales")
+        if total is None or pd.isna(total) or not total:
+            return
+        st.markdown(
+            f'<div class="dash-note">Gender and age charts cover {self._format(covered)} of '
+            f'{self._format(total)} total sales ({covered / float(total) * 100:.1f}%). '
+            'The rest has no customer gender or age on record.</div>',
+            unsafe_allow_html=True,
+        )
 
     def render_demographic_analysis(self, filters):
         """Backwards-compatible alias for render_demographics."""
@@ -521,23 +651,28 @@ class DashboardManager:
     # District Comparison — rankings (Top/Bottom 5/10) & multi-district comparison
     # ------------------------------------------------------------------
     def render_comparison(self, filters, show_map=True):
-        map_slot = st.container()
-        if show_map:
-            self.render_overview(filters)
-        self._section("comparison")
         ranking_data = self._ranking_data(filters)
-        ranking = self._render_ranking(ranking_data) if self._ready("ranking") else None
+        if show_map:
+            self._scope_line(filters)
+        controls = self._ranking_controls() if self._ready("ranking") else None
+        map_slot = None
+        if show_map:
+            map_slot = self._top_row(filters, st.container, all_districts_note=True, scope=False)
+        ranking = self._render_ranking(ranking_data, *controls) if controls else None
         comparison = self._render_multi_district(filters, ranking_data) if self._ready("district_compare") else None
-        with map_slot:
+        with (map_slot if map_slot is not None else st.container()):
             self._render_comparison_map(ranking_data, ranking, comparison, show_map)
 
-    def _render_ranking(self, ranking_data):
-        panel = PANELS["ranking"]
+    def _ranking_controls(self):
+        # Above the map, because they change what the map shows.
         with self._card():
             left, right = st.columns(2)
             direction = left.radio("Rank", ["Top", "Bottom"], horizontal=True, key="rank_dir")
             count = right.radio("Show", [5, 10], horizontal=True, key="rank_count")
+        return direction, count
 
+    def _render_ranking(self, ranking_data, direction, count):
+        panel = PANELS["ranking"]
         with self._card():
             self._card_header(panel, title=f"{direction} {count} districts")
             result = self._analyze(panel, ranking_data, count, direction.lower())
@@ -550,12 +685,15 @@ class DashboardManager:
                 st.plotly_chart(self._fit(figure), width="stretch", config={"displayModeBar": False})
             if not localized.empty:
                 table = pd.DataFrame({
-                    "Rank": localized["rank"].tolist(),
-                    "Code": localized["district_code"].tolist(),
+                    "Rank": [str(r) for r in localized["rank"]],
                     "District": localized["district_name"].tolist(),
-                    "Estimated Sales (KRW)": [self._format_int(v) for v in localized["total_sales"]],
+                    "Estimated Sales (KRW)": self._format_column(localized["total_sales"]),
                 })
-                st.dataframe(table, width="stretch", hide_index=True)
+                # Every value is already printed on the bars; the table stays one click away, like the age table.
+                with st.expander("Show table"):
+                    st.dataframe(table, width="stretch", hide_index=True, column_config={
+                        "Rank": st.column_config.TextColumn(width="small"),
+                    })
             return result
 
     def _render_multi_district(self, filters, ranking_data):
@@ -619,17 +757,35 @@ class DashboardManager:
             plot = getattr(self.district_visualizer, panel.plot)
             figure = self._safe_call(plot, localized, label=self._label(panel.visualizer, panel.plot))
             if figure is not None:
+                bars = [t for t in figure.data if getattr(t, "type", "") == "bar"]
+                if bars and len(bars[0].x or []) == len(localized):
+                    refs = [bool(r) for r in localized["is_reference"]]
+                    unit = self._unit_for(localized["total_sales"])
+                    bars[0].update(
+                        marker_color=[ACCENT if r else LIGHT for r in refs],
+                        text=[
+                            self._format(v, unit) + (" (baseline)" if r else
+                                                     ("" if pd.isna(pct) else f" ({float(pct):+.1f}%)"))
+                            for v, r, pct in zip(localized["total_sales"], refs, localized["percent_diff"])
+                        ],
+                        textposition="outside", cliponaxis=False, constraintext="none",
+                        textfont=dict(size=14, color="#1F2937"),
+                    )
                 st.plotly_chart(self._fit(figure), width="stretch", config={"displayModeBar": False})
 
+            refs = [bool(r) for r in localized["is_reference"]]
+            gaps = self._format_column(localized["difference"], signed=True)
             table = pd.DataFrame({
-                "Code": localized["district_code"].tolist(),
-                "District": localized["district_name"].tolist(),
-                "Estimated Sales (KRW)": [self._format_int(v) for v in localized["total_sales"]],
-                "Gap vs. Baseline (KRW)": [self._format_signed_int(v) for v in localized["difference"]],
-                "Gap (%)": [self._format_pct(v, signed=True) for v in localized["percent_diff"]],
-                "Role": ["Baseline" if bool(r) else "Compared" for r in localized["is_reference"]],
+                "District": [n + (" (baseline)" if r else "") for n, r in zip(localized["district_name"], refs)],
+                "Estimated Sales (KRW)": self._format_column(localized["total_sales"]),
+                "Gap vs. Baseline (KRW)": ["—" if r else g for g, r in zip(gaps, refs)],
+                "Gap (%)": ["—" if r else self._format_pct(v, signed=True)
+                            for v, r in zip(localized["percent_diff"], refs)],
             })
-            st.dataframe(table, width="stretch", hide_index=True)
+            # Gaps are printed on the bars; the full table stays one click away.
+            with st.expander("Show table"):
+                st.dataframe(self._styled(table, ["Gap vs. Baseline (KRW)", "Gap (%)"]),
+                             width="stretch", hide_index=True)
             return comp_result
 
     # ------------------------------------------------------------------
@@ -638,7 +794,7 @@ class DashboardManager:
     def _render_sales_map(self, filters):
         if self._ready("district_map"):
             with self._card():
-                st.subheader("Sales by district")
+                self._title("Sales by district", "Bubble size shows each district's sales for the selected filters")
                 self._draw_sales_map(self._period_data(filters), "sales_map")
 
     def _render_demographic_map(self, filters, active):
@@ -650,7 +806,7 @@ class DashboardManager:
         ):
             return
         with self._card():
-            st.subheader("Customer sales share by district")
+            self._title("Customer sales share by district", "Darker dots mean the chosen group buys a larger share there")
             age_groups = self.demographic_analyzer.AGE_GROUPS
             genders = self.demographic_analyzer.GENDERS
             group_options = {
@@ -669,6 +825,7 @@ class DashboardManager:
                     if prepared is not None:
                         figure = self._safe_call(self.map_visualizer.plot_demographic_map, prepared, group,
                                                  label="MapVisualizer.plot_demographic_map()")
+                        self._fit_color_range(figure)
                         self._display_map(figure, "demographic_map")
 
     def _render_comparison_map(self, data, ranking, comparison, active):
@@ -682,12 +839,12 @@ class DashboardManager:
         if not views:
             return
         with self._card():
-            st.subheader("Districts on the map")
+            self._title("Districts on the map", "Where the ranked or selected districts are")
             choice = st.radio("Map data", list(views), horizontal=True, key="comparison_map_data")
             if active:
                 districts = views[choice]
                 if districts is None:
-                    st.info("Choose districts in the comparison controls below." if choice == "Selected districts"
+                    st.info("Choose districts in the Multi-district comparison card below." if choice == "Selected districts"
                             else "No ranking available for this selection.")
                 else:
                     self._draw_sales_map(data, "comparison_map", districts)
@@ -708,9 +865,9 @@ class DashboardManager:
                 )
                 return
 
-            self._draw_sales_map(self._ranking_data(filters), "district_map")
+            self._draw_sales_map(self._ranking_data(filters), "district_map", height=620)
 
-    def _draw_sales_map(self, data, key, districts=None):
+    def _draw_sales_map(self, data, key, districts=None, height=400):
         prepared = data
         if self._has("map_analyzer", "prepare_map_data"):
             args = (districts,) if districts is not None else ()
@@ -723,21 +880,19 @@ class DashboardManager:
             if not references.empty:
                 args = (references.iloc[0],)
         figure = self._safe_call(self.map_visualizer.plot_map, prepared, *args, label="MapVisualizer.plot_map()")
-        self._display_map(figure, key)
+        self._display_map(figure, key, height)
 
-    def _display_map(self, figure, key):
+    def _display_map(self, figure, key, height=400):
         if figure is not None:
-            figure.update_layout(height=420)
+            figure.update_layout(height=height)
+            self._tidy_map(figure, height)
             st.plotly_chart(self._fit(figure), width="stretch", key=key, config={
                 "displayModeBar": True,
                 "displaylogo": False,
                 "modeBarButtons": [["zoomInMap", "zoomOutMap", "resetViewMap"]],
                 "scrollZoom": False,
             })
-            st.caption(
-                "Street map requires internet. Offline outlines are bundled. "
-                "Geographic data: Seoul Metropolitan Government / Seoul Credit Guarantee Foundation."
-            )
+            st.caption("Geographic data: Seoul Metropolitan Government / Seoul Credit Guarantee Foundation.")
 
     # ------------------------------------------------------------------
     # Panel & layout helpers
@@ -747,10 +902,19 @@ class DashboardManager:
         items = [(width, draw) for key, width, draw in items if self._ready(key)]
         if not items:
             return
-        columns = st.columns([w for w, _ in items]) if len(items) > 1 else [st.container()]
+        # Wider gutter now that panels are not boxed, so neighbouring charts do not run together.
+        columns = st.columns([w for w, _ in items], gap="large") if len(items) > 1 else [st.container()]
         for column, (_, draw) in zip(columns, items):
             with column:
                 draw()
+
+    @staticmethod
+    def _title(title, desc=""):
+        st.markdown(
+            f'<div class="dash-head"><span class="dash-panel-title">{escape(title)}</span></div>'
+            + (f'<div class="dash-panel-desc">{escape(desc)}</div>' if desc else ""),
+            unsafe_allow_html=True,
+        )
 
     def _card_header(self, panel, title=None):
         scope = (
@@ -766,7 +930,7 @@ class DashboardManager:
             unsafe_allow_html=True,
         )
 
-    def _render_panel(self, key, data, *extra, title=None, transform=None):
+    def _render_panel(self, key, data, *extra, title=None, transform=None, note=None):
         # Draws one card: analysis method -> (optional transform) -> visualizer -> chart.
         panel = PANELS[key]
         with self._card():
@@ -789,7 +953,15 @@ class DashboardManager:
                 plot = getattr(getattr(self, panel.visualizer), panel.plot)
                 figure = self._safe_call(plot, result, label=self._label(panel.visualizer, panel.plot))
                 if figure is not None:
-                    st.plotly_chart(self._fit(figure), width="stretch", config={"displayModeBar": False})
+                    self._color_by_label(figure)
+                    st.plotly_chart(self._fit(figure, share=key in SHARE_PANELS), width="stretch",
+                                    config={"displayModeBar": False})
+                    text = note(result) if callable(note) else PANEL_NOTES.get(key)
+                    # Always one note line (blank if there is none) so side-by-side panels end level.
+                    # Per-day / per-hour lines are the real answer of their chart, so they read as text, not a footnote.
+                    css = "dash-note key" if key in KEY_NOTES else "dash-note"
+                    st.markdown(f'<div class="{css}">{escape(text) if text else "&nbsp;"}</div>',
+                                unsafe_allow_html=True)
                 return
             self._show_result(result)
 
@@ -816,9 +988,11 @@ class DashboardManager:
         )
         st.markdown(
             '<div class="dash-title">Seoul Commercial District Sales Analysis Dashboard</div>'
-            f'<div class="dash-subtitle">Estimated sales, {span} · '
-            f'{report.get("district_count", 0):,} districts · {report.get("industry_count", 0):,} industries · '
-            'Source: Seoul Commercial District Analysis Service</div>',
+            f'<div class="dash-subtitle">Estimated card sales of {report.get("district_count", 0):,} Seoul '
+            f'commercial districts and {report.get("industry_count", 0):,} industries, {span} '
+            '(districts counted over all quarters). '
+            'Source: Seoul Commercial District Analysis Service. '
+            'Amounts in KRW: T = trillion, B = billion, M = million.</div>',
             unsafe_allow_html=True,
         )
 
@@ -867,8 +1041,8 @@ class DashboardManager:
     def _format_demographic_table(self, df, label_col, label_title):
         return pd.DataFrame({
             label_title: df[label_col].tolist(),
-            "Estimated Sales (KRW)": [self._format_int(v) for v in df["total_sales"]],
-            "Transactions": [self._format_int(v) for v in df["total_transactions"]],
+            "Estimated Sales (KRW)": self._format_column(df["total_sales"]),
+            "Transactions": self._format_column(df["total_transactions"]),
             "Sales Share (%)": [self._format_pct(v) for v in df["sales_share"]],
             "Transaction Share (%)": [self._format_pct(v) for v in df["transaction_share"]],
         })
@@ -891,19 +1065,183 @@ class DashboardManager:
             return None
         return self._safe_call(getattr(analyzer, panel.method), *extra, label=label)
 
-    @staticmethod
-    def _fit(figure):
+    @classmethod
+    def _fit(cls, figure, share=False):
+        # One look for every chart: readable fonts, key values printed on the marks, legend on top.
+        # Only the layout is changed here; the visualizers still decide what is drawn.
         try:
+            kinds = {getattr(trace, "type", "") for trace in figure.data}
+            is_map = bool(kinds & {"scattermap", "scattermapbox"})
+            legend_rows = sum(1 for t in figure.data if t.showlegend is not False) > 1
             figure.update_layout(
                 title=None,
-                margin=dict(l=8, r=8, t=16, b=8),
-                height=figure.layout.height or 340,
+                margin=dict(l=8, r=8, t=8 if is_map else 40 if legend_rows else 22, b=8),
+                height=figure.layout.height or 320,
+                font=CHART_FONT,
+                hoverlabel=dict(font_size=14, bgcolor="#FFFFFF", bordercolor="#D5DBE3",
+                                font_color="#1F2937"),
             )
-            if not any(getattr(trace, "type", "") in ("scattermap", "pie") for trace in figure.data):
-                figure.update_layout(yaxis_tickformat=None, yaxis_exponentformat="B")
+            if "pie" in kinds:
+                figure.update_traces(textfont_size=14, selector=dict(type="pie"))
+                # Slices already carry their names, so the tiny legend beside the donut is dropped.
+                if all(getattr(t, "type", "") == "pie" for t in figure.data):
+                    figure.update_layout(showlegend=False)
+            if kinds & {"scattermap", "scattermapbox", "pie"}:
+                return figure
+            figure.update_layout(
+                yaxis_tickformat=None,
+                yaxis_exponentformat="B",
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, font_size=14),
+            )
+            figure.update_xaxes(tickfont_size=15, title_font_size=15)
+            figure.update_yaxes(tickfont_size=15, title_font_size=15, gridcolor="#EEF1F6")
+            cls._quarter_ticks(figure)
+            if "scatter" in kinds and "bar" not in kinds:
+                # Line charts: hovering anywhere in a quarter's column shows that quarter.
+                figure.update_layout(hovermode="x unified")
+                figure.update_xaxes(showspikes=True, spikemode="across", spikethickness=1,
+                                    spikecolor="#9AA5B1", spikedash="solid")
+            cls._label_values(figure, share)
         except Exception:
             pass
         return figure
+
+    @staticmethod
+    def _tidy_map(figure, height):
+        try:
+            # Legend, notes and the basemap menu were 11px — too small for a projector.
+            figure.update_layout(legend_font_size=13)
+            for note in figure.layout.annotations or ():
+                note.font.size = 13
+            for menu in figure.layout.updatemenus or ():
+                menu.font.size = 13
+            # Same colour meaning as the charts: accent = reference district; no pink/amber reuse.
+            recolor = {"Alley": "#5F6B7A", "Traditional market": "#AE3EC9", "Tourist zone": "#E03131",
+                       "Reference district": ACCENT}
+            points = []
+            for trace in figure.data:
+                if getattr(trace, "type", "") not in ("scattermap", "scattermapbox"):
+                    continue
+                if trace.name in recolor and isinstance(trace.marker.color, str):
+                    trace.marker.color = recolor[trace.name]
+                if getattr(trace.marker, "showscale", None):
+                    # Colour bar inside the map's right edge, so the map keeps the full panel width.
+                    trace.marker.colorbar.update(x=0.99, xanchor="right", y=0.5, yanchor="middle",
+                                                 bgcolor="rgba(255,255,255,0.85)", outlinewidth=0,
+                                                 title_text="Share of sales", title_font_size=13,
+                                                 tickfont_size=13, xpad=8, ypad=8)
+                if trace.hovertemplate:
+                    # Hover shows the English name only (no Korean name, no internal code).
+                    trace.hovertemplate = trace.hovertemplate.replace(
+                        "<br>%{customdata[1]}<br>Code: %{customdata[0]}", "")
+                points += [(la, lo) for la, lo in zip(trace.lat or (), trace.lon or ())
+                           if la is not None and lo is not None]
+            zoom = figure.layout.map.zoom
+            if 1 < len(points) <= 20:
+                # A handful of districts: frame them instead of the whole city.
+                lats, lons = [p[0] for p in points], [p[1] for p in points]
+                span_lat = max(max(lats) - min(lats), 0.01) * 1.8
+                span_lon = max(max(lons) - min(lons), 0.01) * 1.8
+                # MapLibre tiles are 512px: visible degrees = pixels * 360 / (512 * 2^zoom).
+                fit = min(math.log2(height * 360 * 0.79 / (512 * span_lat)),
+                          math.log2((900 if height < 500 else 1400) * 360 / (512 * span_lon)))
+                figure.update_layout(map_center=dict(lat=(max(lats) + min(lats)) / 2,
+                                                     lon=(max(lons) + min(lons)) / 2),
+                                     map_zoom=max(9.0, min(13.0, fit)))
+            elif zoom is not None and abs(zoom - 10.3) < 0.01 and height < 500:
+                # The city view was tuned for a 600px full-width map; zoom out a little for the 400px card.
+                figure.update_layout(map_zoom=9.7)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _quarter_ticks(figure):
+        # Long category ticks were rotated 45°. Show them flat and short:
+        # "2023 Q1" -> "Q1" over "2023", "11:00-14:00" -> "11–14h" (the hours each bar covers).
+        for trace in figure.data:
+            labels = [str(x) for x in (trace.x or [])]
+            if not labels:
+                continue
+            quarters = [re.fullmatch(r"(\d{4}) ?Q([1-4])", label) for label in labels]
+            hours = [re.fullmatch(r"(\d{1,2}):\d{2}\s*[-~]\s*(\d{1,2}):\d{2}", label) for label in labels]
+            if all(quarters):
+                text = [f"Q{m.group(2)}<br>{m.group(1)}" for m in quarters]
+            elif all(hours):
+                text = [f"{int(m.group(1))}–{int(m.group(2))}h" for m in hours]
+            else:
+                continue
+            figure.update_xaxes(tickmode="array", tickvals=labels, ticktext=text, tickangle=0)
+            return
+
+    @classmethod
+    def _label_values(cls, figure, share=False):
+        # Selective direct labels: a value on each bar tip only when there are few bars,
+        # otherwise only on the tallest one; a line gets its last point and its peak.
+        # Every other value stays in the hover tooltip and the table under the chart.
+        bars = [t for t in figure.data if getattr(t, "type", "") == "bar"]
+        peak, has_negative = 0.0, False
+        for trace in bars:
+            horizontal = trace.orientation == "h"
+            numbers = cls._numbers(trace.x if horizontal else trace.y)
+            valid = [v for v in numbers if v is not None]
+            if not valid:
+                continue
+            peak = max(peak, max(abs(v) for v in valid))
+            has_negative = has_negative or min(valid) < 0
+            if len(bars) > 1 or trace.text is not None or trace.texttemplate is not None:
+                continue  # grouped bars use the legend + table; the visualizer may label its own
+            total = sum(valid) if share and min(valid) >= 0 else None
+            top = max(valid)
+            unit = cls._unit_for(valid)
+            labels = [
+                "" if v is None or (len(valid) > MAX_BAR_LABELS and v != top)
+                else cls._format_in(v, unit) + (f" ({v / total * 100:.1f}%)" if total else "")
+                for v in numbers
+            ]
+            trace.update(text=labels, textposition="outside", cliponaxis=False, constraintext="none",
+                         textfont=dict(size=14, color="#1F2937"))
+        if bars:
+            try:
+                # Thinner columns with 4px rounded ends, so bars read as marks, not blocks.
+                figure.update_traces(marker_cornerradius=4, selector=dict(type="bar"))
+            except Exception:
+                pass
+            if figure.layout.bargap is None:
+                figure.update_layout(bargap=0.4)
+        if bars and peak and not has_negative:
+            # Room above the tallest bar for its label.
+            axis = "xaxis" if bars[0].orientation == "h" else "yaxis"
+            if figure.layout[axis].range is None:
+                figure.update_layout({axis: dict(range=[0, peak * 1.15])})
+
+        for trace in figure.data:
+            if getattr(trace, "type", "") != "scatter" or trace.text is not None:
+                continue
+            numbers = cls._numbers(trace.y)
+            points = [i for i, v in enumerate(numbers) if v is not None]
+            if not points:
+                continue
+            low = min(points, key=lambda i: numbers[i])
+            keep = {points[-1], max(points, key=lambda i: numbers[i]), low}
+            unit = cls._unit_for([numbers[i] for i in points])
+            mode = trace.mode or "lines+markers"
+            trace.update(
+                mode=mode if "text" in mode else mode + "+text",
+                text=[cls._format_in(v, unit) if i in keep else "" for i, v in enumerate(numbers)],
+                textposition=["bottom center" if i == low else "top center" for i in range(len(numbers))],
+                cliponaxis=False,
+                textfont=dict(size=14, color="#1F2937"),
+            )
+
+    @staticmethod
+    def _numbers(values):
+        out = []
+        for v in (values if values is not None else []):
+            try:
+                out.append(None if v is None or pd.isna(v) else float(v))
+            except (TypeError, ValueError):
+                out.append(None)
+        return out
 
     @staticmethod
     def _label(attr, method):
@@ -917,19 +1255,120 @@ class DashboardManager:
             st.error(f"This section could not be loaded ({label}): {error}")
             return None
 
-    @staticmethod
-    def _format(value):
+    UNITS = ((1e12, "T"), (1e9, "B"), (1e6, "M"))
+
+    @classmethod
+    def _format(cls, value, unit=None):
+        # Short amount, e.g. 59.95B. With unit="T" every value in a column/chart uses the same unit.
         if value is None or (not isinstance(value, str) and pd.isna(value)):
             return "No data"
         if isinstance(value, bool):
             return str(value)
         if isinstance(value, (int, float)) or hasattr(value, "__int__"):
             number = float(value)
-            for limit, unit in ((1e12, "T"), (1e9, "B"), (1e6, "M")):
+            if unit is not None:
+                limit = dict((u, l) for l, u in cls.UNITS).get(unit)
+                return f"{cls._sig(number / limit)}{unit}" if limit else f"{number:,.0f}"
+            for limit, name in cls.UNITS:
                 if abs(number) >= limit:
-                    return f"{number / limit:,.2f}{unit}"
+                    return f"{cls._sig(number / limit)}{name}"
             return f"{number:,.0f}" if number == int(number) else f"{number:,.2f}"
         return str(value)
+
+    @staticmethod
+    def _sig(number):
+        # Three significant figures: 92.7, 13.6, 3.05, 715. More digits were noise on a slide.
+        size = abs(number)
+        return f"{number:,.0f}" if size >= 100 else f"{number:,.1f}" if size >= 10 else f"{number:,.2f}"
+
+    @classmethod
+    def _format_in(cls, value, unit):
+        # Shared unit for a column/chart, unless the value would read as 0.0x in it (e.g. 52B in a T column).
+        limit = dict((u, l) for l, u in cls.UNITS).get(unit)
+        if limit and value and abs(float(value)) < limit * 0.1:
+            return cls._format(value)
+        return cls._format(value, unit)
+
+    @classmethod
+    def _unit_for(cls, values):
+        # The unit of the largest value, used for the whole column or chart.
+        numbers = [abs(v) for v in cls._numbers(list(values)) if v is not None]
+        peak = max(numbers) if numbers else 0
+        return next((name for limit, name in cls.UNITS if peak >= limit), "")
+
+    @classmethod
+    def _format_column(cls, values, signed=False):
+        values = list(values)
+        unit = cls._unit_for(values)
+        out = []
+        for v in values:
+            if v is None or pd.isna(v):
+                out.append("N/A")
+                continue
+            text = cls._format_in(v, unit)
+            out.append(("+" + text) if signed and not text.startswith("-") else text)
+        return out
+
+    @staticmethod
+    def _color_by_label(figure):
+        # Same colour for the same thing on every chart (Male/Female, Weekday/Weekend).
+        for trace in figure.data:
+            if getattr(trace, "type", "") != "bar" or trace.x is None:
+                continue
+            labels = [str(x) for x in trace.x]
+            if not any(label in LABEL_COLORS for label in labels):
+                continue
+            current = trace.marker.color
+            base = list(current) if isinstance(current, (list, tuple)) else [current or ACCENT] * len(labels)
+            trace.marker.color = [LABEL_COLORS.get(label, base[i]) for i, label in enumerate(labels)]
+
+    @staticmethod
+    def _fit_color_range(figure):
+        # The demographic map ships a fixed 0-100% scale; real shares sit far lower, so every dot looked pale.
+        if figure is None:
+            return
+        for trace in figure.data:
+            marker = getattr(trace, "marker", None)
+            colors = getattr(marker, "color", None) if marker is not None else None
+            if isinstance(colors, (list, tuple)) and getattr(marker, "cmax", None) is not None:
+                values = pd.Series([float(c) for c in colors if c is not None and not pd.isna(c)])
+                if not values.empty:
+                    low, top = values.quantile(0.05), values.quantile(0.95)
+                    marker.cmin = max(0.0, (low // 5) * 5)
+                    marker.cmax = max(marker.cmin + 5, min(100.0, -(-top // 5) * 5))
+
+    def _per_hour_note(self, result):
+        # Time slots span 3 to 6 hours, so per-hour sales show the real busiest window.
+        try:
+            best = None
+            for label, value in zip(result["time_slot"], result["total_sales"]):
+                m = re.fullmatch(r"(\d{1,2}):\d{2}\s*[-~]\s*(\d{1,2}):\d{2}", str(label))
+                if not m or pd.isna(value):
+                    continue
+                hours = int(m.group(2)) - int(m.group(1))
+                if hours > 0 and (best is None or value / hours > best[1]):
+                    best = (f"{int(m.group(1))}–{int(m.group(2))}h", float(value) / hours)
+            if best:
+                return f"Slots cover 3–6 hours. Per hour, the busiest window is {best[0]} ({self._format(best[1])}/h)."
+        except Exception:
+            pass
+        return None
+
+    def _per_day_note(self, result):
+        # Five weekdays vs two weekend days: the per-day average is the fair comparison.
+        try:
+            per_day = {}
+            for label, value in zip(result["day_type"], result["total_sales"]):
+                days = 5 if str(label) == "Weekday" else 2 if str(label) == "Weekend" else None
+                if days and not pd.isna(value):
+                    per_day[str(label)] = float(value) / days
+            if len(per_day) == 2:
+                unit = self._unit_for(per_day.values())
+                return (f"Per day: weekday {self._format(per_day['Weekday'], unit)} vs "
+                        f"weekend {self._format(per_day['Weekend'], unit)}.")
+        except Exception:
+            pass
+        return None
 
     @staticmethod
     def _format_int(value):
@@ -938,16 +1377,53 @@ class DashboardManager:
         return f"{int(value):,}"
 
     @staticmethod
-    def _format_signed_int(value):
+    def _exact(value, unit):
+        # Full number shown when hovering a key-figure card, e.g. "59,946,178,425 KRW".
+        if value is None or pd.isna(value):
+            return ""
+        return f"{int(value):,} {unit}"
+
+    @classmethod
+    def _format_signed(cls, value):
+        # Short signed amount for tables, e.g. +383.03B / -715.36B
         if value is None or pd.isna(value):
             return "N/A"
-        return f"{int(value):+,}"
+        text = cls._format(value)
+        return text if text.startswith("-") else "+" + text
+
+    @staticmethod
+    def _styled(table, signed=()):
+        # Colour +/- columns green/red so growth and gaps can be read at a glance.
+        def tone(value):
+            text = str(value)
+            if not re.sub(r"[^1-9]", "", text):
+                return ""  # zero change stays neutral
+            if text.startswith("+"):
+                return "color: #0F7B4F; font-weight: 600"
+            if text.startswith("-"):
+                return "color: #C92A2A; font-weight: 600"
+            return ""
+
+        try:
+            styler = table.style
+            mapper = getattr(styler, "map", None) or styler.applymap
+            return mapper(tone, subset=list(signed)) if signed else styler
+        except Exception:
+            return table
+
+    @staticmethod
+    def _short_pct(text):
+        # "-3.10%" from the visualizer -> "-3.1%", same precision as the tables.
+        try:
+            return f"{float(str(text).rstrip('%')):+.1f}%"
+        except (TypeError, ValueError):
+            return "" if text is None else str(text)
 
     @staticmethod
     def _format_pct(value, signed=False):
         if value is None or pd.isna(value):
             return "N/A"
-        return f"{float(value):+.2f}%" if signed else f"{float(value):.2f}%"
+        return f"{float(value):+.1f}%" if signed else f"{float(value):.1f}%"
 
     @staticmethod
     def _show_result(result):
